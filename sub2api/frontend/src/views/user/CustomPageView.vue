@@ -9,7 +9,7 @@
         </div>
 
         <div
-          v-else-if="!menuItem"
+          v-else-if="!isMarkdownMode && !menuItem"
           class="flex h-full items-center justify-center p-10 text-center"
         >
           <div class="max-w-md">
@@ -25,6 +25,11 @@
               {{ t('customPage.notFoundDesc') }}
             </p>
           </div>
+        </div>
+
+        <!-- Preset page that has no content yet -->
+        <div v-else-if="emptyContent" class="flex h-full items-center justify-center p-10 text-center">
+          <p class="text-sm text-gray-500 dark:text-dark-400">{{ t('customPage.emptyContent') }}</p>
         </div>
 
         <!-- Markdown mode with TOC -->
@@ -137,14 +142,21 @@ import AppLayout from '@/components/layout/AppLayout.vue'
 import Icon from '@/components/icons/Icon.vue'
 import { buildApiUrl } from '@/api/client'
 import { buildEmbeddedUrl, detectTheme } from '@/utils/embedded-url'
-import { marked } from 'marked'
-import DOMPurify from 'dompurify'
+import { renderPageMarkdown } from '@/utils/markdownPage'
+import '@/styles/markdown-page.css'
 
 interface TocItem {
   id: string
   text: string
   level: number
 }
+
+const props = defineProps<{
+  /** Built-in page (e.g. the tutorial) rendered without a custom menu item. */
+  presetSlug?: string
+}>()
+
+const MARKDOWN_REFRESH_INTERVAL_MS = 10_000
 
 const { t, locale } = useI18n()
 const route = useRoute()
@@ -155,12 +167,16 @@ const adminSettingsStore = useAdminSettingsStore()
 const loading = ref(false)
 const pageTheme = ref<'light' | 'dark'>('light')
 const renderedHtml = ref('')
+const emptyContent = ref(false)
 const markdownContainer = ref<HTMLElement | null>(null)
 const tocItems = ref<TocItem[]>([])
 const tocVisible = ref(typeof window !== 'undefined' ? window.innerWidth > 768 : true)
 const activeHeadingId = ref('')
 let themeObserver: MutationObserver | null = null
 let markdownRequestVersion = 0
+let markdownEtag = ''
+let markdownRefreshing = false
+let markdownRefreshTimer: ReturnType<typeof setInterval> | undefined
 
 const embedShell = ref<HTMLElement | null>(null)
 const openButton = ref<HTMLAnchorElement | null>(null)
@@ -233,6 +249,7 @@ const menuItem = computed(() => {
 })
 
 const markdownSlug = computed(() => {
+  if (props.presetSlug) return props.presetSlug
   const item = menuItem.value
   if (!item) return ''
   if (item.page_slug) return item.page_slug
@@ -267,27 +284,40 @@ function generateHeadingId(text: string, index: number): string {
   return base ? `${base}-${index}` : `heading-${index}`
 }
 
-function isRelativeMarkdownAsset(src: string): boolean {
-  const trimmed = src.trim()
-  if (!trimmed || /^[a-z][a-z0-9+.-]*:/i.test(trimmed) || trimmed.startsWith('//') || trimmed.startsWith('/')) {
-    return false
+function renderMarkdown(slug: string, raw: string) {
+  emptyContent.value = !!props.presetSlug && !raw.trim()
+  if (emptyContent.value) {
+    renderedHtml.value = ''
+    tocItems.value = []
+    return
   }
-  const [pathPart] = trimmed.split(/([?#].*)/, 2)
-  return pathPart
-    .split('/')
-    .filter((part) => part && part !== '.')
-    .every((part) => part !== '..' && !part.includes('\\'))
+  const sanitized = renderPageMarkdown(slug, raw)
+
+  // Inject IDs into headings and build TOC
+  const toc: TocItem[] = []
+  let headingIndex = 0
+  const withIds = sanitized.replace(
+    /<(h[1-4])[^>]*>(.*?)<\/h[1-4]>/gi,
+    (_, tag: string, content: string) => {
+      const level = parseInt(tag[1])
+      const text = content.replace(/<[^>]+>/g, '').trim()
+      const id = generateHeadingId(text, headingIndex++)
+      toc.push({ id, text, level })
+      return `<${tag} id="${id}">${content}</${tag}>`
+    }
+  )
+
+  renderedHtml.value = withIds
+  tocItems.value = toc
 }
 
-function buildPageImageUrl(slug: string, src: string): string {
-  const trimmed = src.trim()
-  const [pathPart, suffix = ''] = trimmed.split(/([?#].*)/, 2)
-  const encodedPath = pathPart
-    .split('/')
-    .filter((part) => part && part !== '.')
-    .map((part) => encodeURIComponent(part))
-    .join('/')
-  return buildApiUrl(`/pages/${encodeURIComponent(slug)}/images/${encodedPath}${suffix}`)
+function fetchMarkdownPage(slug: string, etag?: string): Promise<Response> {
+  return fetch(buildApiUrl(`/pages/${encodeURIComponent(slug)}`), {
+    headers: {
+      ...(authStore.token ? { Authorization: `Bearer ${authStore.token}` } : {}),
+      ...(etag ? { 'If-None-Match': etag } : {}),
+    },
+  })
 }
 
 async function fetchAndRenderMarkdown(slug: string) {
@@ -295,45 +325,25 @@ async function fetchAndRenderMarkdown(slug: string) {
   loading.value = true
   tocItems.value = []
   activeHeadingId.value = ''
+  emptyContent.value = false
+  markdownEtag = ''
   try {
-    const resp = await fetch(buildApiUrl(`/pages/${encodeURIComponent(slug)}`), {
-      headers: authStore.token ? { Authorization: `Bearer ${authStore.token}` } : {},
-    })
+    const resp = await fetchMarkdownPage(slug)
     if (version !== markdownRequestVersion) return
     if (!resp.ok) {
-      renderedHtml.value = `<p class="text-red-500">${t('common.pageNotFound')}</p>`
+      // A preset page that has not been written yet is simply empty; a missing
+      // page behind a custom menu item is a configuration error.
+      if (resp.status === 404 && props.presetSlug) {
+        emptyContent.value = true
+      } else {
+        renderedHtml.value = `<p class="text-red-500">${t('common.pageNotFound')}</p>`
+      }
       return
     }
-    let raw = await resp.text()
+    const raw = await resp.text()
     if (version !== markdownRequestVersion) return
-
-    raw = raw.replace(
-      /!\[([^\]]*)\]\(([^)]+)\)/g,
-      (match, alt, src) => isRelativeMarkdownAsset(src) ? `![${alt}](${buildPageImageUrl(slug, src)})` : match
-    )
-
-    const html = marked.parse(raw) as string
-    const sanitized = DOMPurify.sanitize(html, {
-      ADD_TAGS: ['iframe'],
-      ADD_ATTR: ['allowfullscreen', 'frameborder', 'src'],
-    })
-
-    // Inject IDs into headings and build TOC
-    const toc: TocItem[] = []
-    let headingIndex = 0
-    const withIds = sanitized.replace(
-      /<(h[1-4])[^>]*>(.*?)<\/h[1-4]>/gi,
-      (_, tag: string, content: string) => {
-        const level = parseInt(tag[1])
-        const text = content.replace(/<[^>]+>/g, '').trim()
-        const id = generateHeadingId(text, headingIndex++)
-        toc.push({ id, text, level })
-        return `<${tag} id="${id}">${content}</${tag}>`
-      }
-    )
-
-    renderedHtml.value = withIds
-    tocItems.value = toc
+    markdownEtag = resp.headers?.get('ETag') ?? ''
+    renderMarkdown(slug, raw)
   } catch {
     if (version === markdownRequestVersion) {
       renderedHtml.value = '<p class="text-red-500">Failed to load page</p>'
@@ -341,11 +351,40 @@ async function fetchAndRenderMarkdown(slug: string) {
   } finally {
     if (version === markdownRequestVersion) {
       loading.value = false
-      await nextTick()
-      await nextTick()
-      if (version === markdownRequestVersion) injectCopyButtons()
+      await injectCopyButtonsWhenRendered(version)
     }
   }
+}
+
+// Revalidates the page in the background so content published by an admin
+// shows up without a reload. A 304 or a failed poll leaves the view untouched.
+async function refreshMarkdown() {
+  const slug = markdownSlug.value
+  if (!slug || loading.value || markdownRefreshing || document.visibilityState === 'hidden') return
+  const version = markdownRequestVersion
+  markdownRefreshing = true
+  try {
+    const resp = await fetchMarkdownPage(slug, markdownEtag)
+    if (version !== markdownRequestVersion || resp.status === 304 || !resp.ok) return
+    const raw = await resp.text()
+    if (version !== markdownRequestVersion) return
+    markdownEtag = resp.headers?.get('ETag') ?? ''
+    renderMarkdown(slug, raw)
+    await injectCopyButtonsWhenRendered(version)
+  } catch {
+    // Keep the content on screen; the next poll retries.
+  } finally {
+    markdownRefreshing = false
+  }
+}
+
+function stopMarkdownRefresh() {
+  clearInterval(markdownRefreshTimer)
+  markdownRefreshTimer = undefined
+}
+
+function onVisibilityChange() {
+  if (document.visibilityState === 'visible') void refreshMarkdown()
 }
 
 function scrollToHeading(id: string) {
@@ -385,6 +424,13 @@ function onContentScroll() {
   })
 }
 
+// v-html replaces the whole subtree, so the buttons are re-added after every render.
+async function injectCopyButtonsWhenRendered(version: number) {
+  await nextTick()
+  await nextTick()
+  if (version === markdownRequestVersion) injectCopyButtons()
+}
+
 function injectCopyButtons() {
   const container = markdownContainer.value
   if (!container) return
@@ -411,8 +457,10 @@ function injectCopyButtons() {
 }
 
 watch(markdownSlug, (slug) => {
+  stopMarkdownRefresh()
   if (slug) {
     fetchAndRenderMarkdown(slug)
+    markdownRefreshTimer = setInterval(() => void refreshMarkdown(), MARKDOWN_REFRESH_INTERVAL_MS)
   } else {
     markdownRequestVersion++
     loading.value = false
@@ -432,9 +480,11 @@ onMounted(async () => {
       attributes: true,
       attributeFilter: ['class'],
     })
+    document.addEventListener('visibilitychange', onVisibilityChange)
   }
 
-  if (appStore.publicSettingsLoaded) return
+  // A preset page does not depend on the custom menu, so it need not wait for public settings.
+  if (props.presetSlug || appStore.publicSettingsLoaded) return
   loading.value = true
   try {
     await appStore.fetchPublicSettings()
@@ -445,6 +495,8 @@ onMounted(async () => {
 
 onUnmounted(() => {
   markdownRequestVersion++
+  stopMarkdownRefresh()
+  document.removeEventListener('visibilitychange', onVisibilityChange)
   if (themeObserver) {
     themeObserver.disconnect()
     themeObserver = null
@@ -538,47 +590,4 @@ onUnmounted(() => {
   box-shadow: none;
   background: transparent;
 }
-</style>
-
-<style>
-.markdown-page-content {
-  line-height: 1.7;
-  color: inherit;
-}
-.markdown-page-content h1 { @apply text-3xl font-bold mt-8 mb-4 pb-2 border-b border-gray-200 dark:border-dark-600; }
-.markdown-page-content h2 { @apply text-2xl font-bold mt-6 mb-3; }
-.markdown-page-content h3 { @apply text-xl font-semibold mt-5 mb-2; }
-.markdown-page-content h4 { @apply text-lg font-semibold mt-4 mb-2; }
-.markdown-page-content p { @apply mb-4; }
-.markdown-page-content ul { @apply list-disc pl-6 mb-4; }
-.markdown-page-content ol { @apply list-decimal pl-6 mb-4; }
-.markdown-page-content li { @apply mb-1; }
-.markdown-page-content a { @apply text-primary-500 hover:text-primary-600 underline; }
-.markdown-page-content blockquote { @apply border-l-4 border-gray-300 dark:border-dark-500 pl-4 italic text-gray-600 dark:text-dark-300 my-4; }
-.markdown-page-content img { @apply max-w-full h-auto rounded-lg my-4; }
-.markdown-page-content table { @apply w-full border-collapse my-4; }
-.markdown-page-content th { @apply border border-gray-300 dark:border-dark-500 px-3 py-2 bg-gray-50 dark:bg-dark-700 font-semibold text-left; }
-.markdown-page-content td { @apply border border-gray-300 dark:border-dark-500 px-3 py-2; }
-.markdown-page-content code { @apply bg-gray-100 dark:bg-dark-700 px-1.5 py-0.5 rounded text-sm font-mono; }
-.markdown-page-content pre { @apply bg-gray-900 dark:bg-dark-900 text-gray-100 p-4 rounded-lg overflow-x-auto my-4 relative; }
-.markdown-page-content pre code { @apply bg-transparent p-0 text-inherit; }
-.markdown-page-content hr { @apply my-6 border-gray-200 dark:border-dark-600; }
-
-.copy-btn {
-  position: absolute;
-  top: 8px;
-  right: 8px;
-  padding: 4px 10px;
-  font-size: 12px;
-  border-radius: 4px;
-  background: rgba(255, 255, 255, 0.15);
-  color: #e2e8f0;
-  border: 1px solid rgba(255, 255, 255, 0.2);
-  cursor: pointer;
-  opacity: 0;
-  transition: opacity 0.2s, background 0.2s;
-  font-family: inherit;
-}
-.copy-btn:hover { background: rgba(255, 255, 255, 0.25); }
-pre:hover .copy-btn { opacity: 1; }
 </style>

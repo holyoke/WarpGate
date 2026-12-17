@@ -96,3 +96,12 @@ config.global.stubs = {
 
 // 设置全局测试超时
 vi.setConfig({ testTimeout: 10000 })
+
+// jsdom 没有布局：Vue Test Utils 触发点击时会查询命中元素，表格等组件滚动时会读取矩形。
+if (typeof window !== 'undefined' && typeof document.elementFromPoint !== 'function') {
+  document.elementFromPoint = () => null
+}
+if (typeof Range !== 'undefined' && typeof Range.prototype.getClientRects !== 'function') {
+  Range.prototype.getClientRects = () => [] as unknown as DOMRectList
+  Range.prototype.getBoundingClientRect = () => new DOMRect() as DOMRect
+}

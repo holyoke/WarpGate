@@ -80,3 +80,20 @@ describe('AppSidebar subscription feature flag', () => {
     expect(componentSource).toMatch(/path: '\/purchase'[^\n]*label: purchaseNavLabel\.value/)
   })
 })
+
+describe('AppSidebar tutorial entries', () => {
+  it('lists the tutorial as the last built-in personal item, right before the custom menu items', () => {
+    expect(componentSource).toMatch(
+      /\{ path: '\/tutorial', label: t\('nav\.tutorial'\), icon: BookIcon \},\s*\.\.\.customMenuItemsForUser\.value\.map/
+    )
+  })
+
+  it('places the admin tutorial entry directly before System Settings in both layout modes', () => {
+    expect(componentSource).toMatch(
+      /filtered\.push\(\{ path: '\/admin\/tutorial', label: t\('nav\.tutorial'\), icon: BookIcon \}\)\s*filtered\.push\(\{ path: '\/admin\/settings'/
+    )
+    expect(componentSource).toMatch(
+      /^ {2}visible\.push\(\{ path: '\/admin\/tutorial', label: t\('nav\.tutorial'\), icon: BookIcon \}\)\s*visible\.push\(\{ path: '\/admin\/settings'/m
+    )
+  })
+})

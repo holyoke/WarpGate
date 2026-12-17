@@ -84,7 +84,14 @@ export default {
     tableOfContents: 'Contents',
     copyCode: 'Copy',
     copiedCode: 'Copied',
-    copyCodeFailed: 'Failed'
+    copyCodeFailed: 'Failed',
+    emptyContent: 'No content yet'
+  },
+
+  // Tutorial (built-in Markdown page)
+  tutorial: {
+    title: 'Tutorial',
+    description: 'Step-by-step guide from getting a key to configuring your client'
   },
 
   // Announcements Page

@@ -82,7 +82,14 @@ export default {
     tableOfContents: '目录',
     copyCode: '复制',
     copiedCode: '已复制',
-    copyCodeFailed: '失败'
+    copyCodeFailed: '失败',
+    emptyContent: '暂无内容'
+  },
+
+  // Tutorial (built-in Markdown page)
+  tutorial: {
+    title: '使用教程',
+    description: '从获取密钥到客户端配置，一步一步上手'
   },
 
   // Announcements Page
